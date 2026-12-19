@@ -47,10 +47,8 @@ final class Pages
     ];
 
     private array $index;
-    private array $benchmarks;      // by key
-    private array $models;          // by slug
-    private array $listed;          // the listed benchmarks (Snapshot::LISTED) by key: the ones the site shows
-    private array $listedModels;    // the models with a score on a listed benchmark, by slug
+    private array $benchmarks;      // by key: the listed ones (Snapshot::LISTED), all the API holds
+    private array $models;          // by slug: those with a score on a listed benchmark
     private string $home;           // the home page's benchmark key (Snapshot::home)
     private array $capabilities;    // label by id
     private string $date;           // when the measured scores were retrieved
@@ -59,10 +57,8 @@ final class Pages
     {
         $this->index = $api->index();
         $this->benchmarks = array_column($api->benchmarks()['benchmarks'], null, 'key');
-        $this->listed = array_filter($this->benchmarks, fn ($b) => $b['listed']);
         $this->home = $api->home();
         $this->models = array_column($api->models()['models'], null, 'slug');
-        $this->listedModels = array_filter($this->models, fn ($m) => $m['listed']);
         $this->capabilities = array_column($this->index['capabilities'], 'label', 'id');
         $this->date = $this->index['data_retrieved_at'] ?? '';
     }
@@ -99,6 +95,14 @@ final class Pages
         $md = self::markdownUrl(...);
         $lines = [
             '# benchgap', '', '> ' . self::ABOUT, '', $this->facts(), '',
+            '## Query the API', '',
+            "Look up a score by name, with no slug or key: " . Api::SEARCH . '. '
+                . 'Names are matched loosely (gpt 5, GPT-5 and gpt5 are the same); a model alone gives its scores, a benchmark alone its leaderboard. '
+                . 'The answers are small JSON documents; a name that fits several, or none, answers with the names to try. '
+                . 'Scores are fractions from 0 to 1 (0.614 is 61.4%), and error_pp is in percentage points. ' . "Examples ([more]($site/api.md)):",
+            '',
+            ...array_map(fn ($e) => "- [{$e[0]}]({$e[1]})", $this->api->searchExamples()),
+            '',
             'Every page of the site is also Markdown, at its URL with .md appended (' . $md("$site/") . ' for the home page), '
                 . 'as linked below; a model\'s page is ' . $md("$site/model/{slug}") . ", its slug from the [model list]($site/api/v1/models.json).",
             '', '## Pages', '',
@@ -116,7 +120,7 @@ final class Pages
             '- ' . $md("$site/compare/{a}/from/{provider}") . ' and ' . $md("$site/compare/{a}/below/{provider}") . ': the same, among one provider\'s models (as in the model list)',
             '', '## Leaderboards', '',
         ];
-        foreach ($this->listed as $b) {
+        foreach ($this->benchmarks as $b) {
             $lines[] = "- [{$b['label']}](" . $md($b['page']) . "): {$b['n_measured']} measured and {$b['n_estimated']} estimated scores";
         }
         array_push(
@@ -138,7 +142,7 @@ final class Pages
         foreach ($this->rules() as $item) {
             $lines[] = '- ' . strip_tags($item);
         }
-        foreach ($this->listed as $key => $b) {
+        foreach ($this->benchmarks as $key => $b) {
             $scores = $this->api->benchmark($key)['scores'];
             array_push($lines, '', "## {$b['label']}", '');
             if ($b['description']) {
@@ -160,8 +164,8 @@ final class Pages
         $pages = [
             ...array_map(fn ($path) => Api::SITE_URL . $path, array_keys(self::PAGES)),
             // the home benchmark's page is the home page's (its canonical URL is /)
-            ...array_column(array_diff_key($this->listed, [$this->home => true]), 'page'),
-            ...array_column($this->listedModels, 'page'),
+            ...array_column(array_diff_key($this->benchmarks, [$this->home => true]), 'page'),
+            ...array_column($this->models, 'page'),
             // only the calibrations that make estimates: the others are noindex (mapping())
             ...array_column(array_filter($this->api->mappings()['mappings'], fn ($m) => $m['n_estimates'] > 0), 'page'),
         ];
@@ -227,7 +231,7 @@ final class Pages
         }
         $rows = array_map(fn ($s) => [
             $this->link($this->benchmarks[$s['benchmark']]), self::pct($s['score']) . '%', self::source($s),
-        ], $this->listedScores($slug));
+        ], $this->api->model($slug)['scores']);
         $plural = $m['n_measured'] === 1 ? '' : 's';
         return $this->result("{$m['name']} benchmark scores",
             "{$m['name']} benchmark scores: measured on {$m['n_measured']} benchmark$plural"
@@ -293,8 +297,8 @@ final class Pages
             return null;
         }
         $mb = $this->models[$b];
-        $sa = array_column($this->listedScores($a), null, 'benchmark');
-        $sb = array_column($this->listedScores($b), null, 'benchmark');
+        $sa = array_column($this->api->model($a)['scores'], null, 'benchmark');
+        $sb = array_column($this->api->model($b)['scores'], null, 'benchmark');
         $shared = array_intersect_key($sa, $sb);
         $wins = [0, 0, 0];   // a ahead, b ahead, even (both measured)
         foreach ($shared as $k => $s) {
@@ -351,7 +355,7 @@ final class Pages
     public function matrix(): array
     {
         $models = array_map(fn ($m) => '<li>' . $this->link($m) . " ({$m['n_measured']} measured, {$m['n_estimated']} estimated)</li>",
-            $this->listedModels);
+            $this->models);
         return $this->result('LLM benchmark score matrix',
             'Every model on every benchmark: measured LLM scores and calibrated estimates for the missing ones, side by side.', '/matrix',
             $this->header('Score matrix', 'Every model × every benchmark',
@@ -403,8 +407,7 @@ final class Pages
 
     public function multivariate(): array
     {
-        // of listed benchmarks from listed ones
-        $fits = array_filter($this->api->multivariate(), fn ($m) => isset($this->listed[$m['target']]) && !array_diff_key(array_flip($m['features']), $this->listed));
+        $fits = $this->api->multivariate();   // of listed benchmarks from listed ones
         $rows = array_map(fn ($m) => [
             $this->link($this->benchmarks[$m['target']]) . ' ~ ' . implode(' + ', array_map(fn ($f) => $this->link($this->benchmarks[$f]), $m['features'])),
             self::esc($m['method_name']), $m['n_models'], self::error($m['loo_rmse_pp']),
@@ -613,7 +616,33 @@ final class Pages
                 . "with each estimate's confidence level and error. Free, no key, readable from any origin. The site's views made from "
                 . 'these scores (model compare, the multivariate and cross-domain fits) are not part of v1.</p>'
                 . "<p>Base URL: <code>$base</code></p>")
-            . '<ul>' . implode('', $endpoints) . '</ul>');
+            . '<ul>' . implode('', $endpoints) . '</ul>'
+            . $this->searchSection());
+    }
+
+    /** the API page's search section: what it takes, examples, and the first example's response */
+    private function searchSection(): string
+    {
+        $examples = $this->api->searchExamples();
+        $sample = '';
+        if ($examples) {
+            parse_str((string) parse_url($examples[0][1], PHP_URL_QUERY), $query);
+            $sample = '<h3 class="h3">The first example\'s response</h3><pre>' . self::esc(json_encode($this->api->search($query)[1],
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE)) . '</pre>';
+        }
+        return '<section class="section"><h2 class="h2">Search</h2>'
+            . '<p>Find a model or a benchmark by name, with no slug or key: <code>' . self::esc(Api::SEARCH . '&limit={limit}') . '</code>. '
+            . 'Names are matched loosely: case, spaces and punctuation do not count (<code>gpt 5</code>, <code>GPT-5</code> and <code>gpt5</code> are the same), '
+            . 'an exact name wins over longer ones that contain it, and a benchmark without a version is its current one. '
+            . 'Only what the site shows is searched: listed models and benchmarks, and of a score, its source, confidence, error and, for an estimate, why its confidence is not high and the measured scores it came from.</p>'
+            . '<p>Scores are fractions from 0 to 1 (0.614 is 61.4%), and <code>error_pp</code> is in percentage points (the ± on the site).</p>'
+            . '<ul><li><b>model and benchmark</b>: the one score</li><li><b>model</b>: the model and its score on every benchmark it has one on</li>'
+            . '<li><b>benchmark</b>: its leaderboard, the top <code>limit</code> (' . Api::SEARCH_LIMIT . ' unless given, at most ' . Api::SEARCH_MAX . ')</li></ul>'
+            . '<p>A name that fits several answers HTTP 300 with the matches, one that fits none 404 with the closest names, each with the URL to repeat the search with. '
+            . 'A name one letter from a single listed one with the same digits (a typo: <code>claud opus</code>) is read as that one, with a <code>note</code> saying so.</p>'
+            . '<h3 class="h3">Examples</h3><ul>'
+            . implode('', array_map(fn ($e) => '<li>' . self::esc(ucfirst($e[0])) . ': <a href="' . self::esc($e[1]) . '">' . self::esc($e[1]) . '</a></li>', $examples))
+            . "</ul>$sample</section>";
     }
 
     /** the 404 page (as renderNotFound, assets/js/ui.js) */
@@ -640,7 +669,8 @@ final class Pages
         $t = $c['confidence'];
         return "As of {$this->date}: {$c['models']} models, {$c['benchmarks']} benchmark versions, {$c['measured']} measured and "
             . "{$c['estimated']} estimated scores ({$t['high']} high, {$t['medium']} medium and {$t['low']} low confidence). "
-            . 'Measured scores come from public leaderboards (' . implode(', ', $this->index['harnesses']) . ').';
+            . 'Measured scores come from public leaderboards (harnesses: ' . implode(', ', $this->index['harnesses']) . '), '
+            . 'as collected by BenchLM.ai (https://benchlm.ai/data, CC BY-NC 4.0); the estimates are benchgap\'s.';
     }
 
     /** the leaderboard's lede (benchLead, assets/js/pages/board.js), from its scores (highest first) */
@@ -812,7 +842,15 @@ final class Pages
 
     private function result(string $title, string $description, ?string $canonical, string $body): array
     {
-        return ['title' => $title, 'description' => $description, 'canonical' => $canonical, 'main' => "<div class=\"page\">$body</div>"];
+        return ['title' => $title, 'description' => $description, 'canonical' => $canonical, 'main' => "<div class=\"page\">$body" . self::agentHint() . '</div>'];
+    }
+
+    // for AI agents reading a page as text: app.js replaces <main> with the page it renders, so people
+    // see it only when that fails (.booting in style.css)
+    private static function agentHint(): string
+    {
+        return '<p class="agent-hint">AI agents: query scores by name at <code>' . self::esc(Api::SEARCH)
+            . '</code> (examples: <a href="/api.md">' . Api::SITE_URL . '/api.md</a>).</p>';
     }
 
     private function header(string $eyebrow, string $h1, string $html): string
@@ -831,7 +869,7 @@ final class Pages
     private function benchmarkList(): string
     {
         $groups = [];
-        foreach ($this->listed as $b) {
+        foreach ($this->benchmarks as $b) {
             $groups[$b['capability']][] = '<li>' . $this->link($b) . '</li>';
         }
         return implode('', array_map(
@@ -851,12 +889,6 @@ final class Pages
     {
         $e = $s['estimate'];
         return $e === null ? 'measured' : 'estimated' . ($e['error_pp'] === null ? '' : ' ± ' . self::error($e['error_pp'])) . ", {$e['confidence']} confidence";
-    }
-
-    /** A model's scores (API objects) on the listed benchmarks. */
-    private function listedScores(string $slug): array
-    {
-        return array_filter($this->api->model($slug)['scores'], fn ($s) => isset($this->listed[$s['benchmark']]));
     }
 
     /** an error in percentage points; a dash when there is none (a fit with no cross-validated error) */

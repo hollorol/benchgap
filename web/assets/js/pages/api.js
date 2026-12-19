@@ -5,6 +5,7 @@ import { pageHead, codeBox, copyButton, seg } from "../ui.js";
 
 const API_BASE = new URL("/api/v1/", location.origin).href;
 const API_ENDPOINTS = [
+  ["search", "A model, a benchmark or both found by a loose name (model=, benchmark=, limit=): one score, a model's scores or a leaderboard. Small documents, made for AI agents."],
   ["index.json", "Entry point: build metadata, endpoint templates, confidence thresholds, capabilities."],
   ["benchmarks.json", "All benchmark versions."],
   ["benchmarks/{name}/{version}.json", "One benchmark with all its scores, highest first."],
@@ -42,14 +43,14 @@ const API_FIELDS = {
     ["capability", "string", "Capability group; benchmarks are only calibrated within one."],
     ["harness, source_url", "string", "Evaluation harness and the leaderboard the measured scores come from."],
     ["n_measured, n_estimated", "integer", "Number of scores of each kind."],
-    ["listed", "boolean", "Shown on the site (has estimates and enough models)."],
+    ["listed", "boolean", "Always true: the API holds the benchmarks the site lists (an estimate and at least 10 models)."],
     ["url, page", "string", "This resource in the API, and on the website."],
   ],
   Model: [
     ["slug, name", "string", "Stable identifier and display name."],
     ["provider, provider_name", "string", html`e.g. <code>openai</code> / OpenAI.`],
     ["n_measured, n_estimated", "integer", "Number of scores of each kind."],
-    ["listed", "boolean", "Shown on the site (has scores on a listed benchmark)."],
+    ["listed", "boolean", "Always true: the API holds the models the site lists (a score on a listed benchmark)."],
     ["url, page", "string", "This resource in the API, and on the website."],
   ],
   Mapping: [
@@ -163,8 +164,10 @@ export function renderApi(data, arg, signal) {
     "models/{slug}.json": [["", ix.listedModels.map((m) => [m.slug, m.name])]],
     "mappings/{id}.json": capGroups(data.mappings, (m) => capOf(m.from), (m) => [String(m.id), `${benchLabel(m.from)} → ${benchLabel(m.to)} (±${pct(m.loo)} pp)`]),
     "harness-tax/{family_id}.json": capGroups(data.families, (f) => f.capability, (f) => [f.family_id, f.label]),
+    // the search's examples, as their query strings
+    search: [["", data.search.map(([what, url]) => [new URL(url).search, what])]],
   };
-  const tryPath = (ep, item) => (tryItems[ep] && item ? ep.replace(/\{.*\}/, item) : ep);
+  const tryPath = (ep, item) => (tryItems[ep] && item ? (ep.includes("{") ? ep.replace(/\{.*\}/, item) : ep + item) : ep);
   // an endpoint's first pick: ix.home if it is among its items, else the first; a build may have none of some (harness-tax families)
   const firstItem = (ep) => {
     const values = (tryItems[ep] || []).flatMap(([, opts]) => opts.map(([v]) => v));
@@ -193,7 +196,8 @@ export function renderApi(data, arg, signal) {
       if (signal.aborted) return;
       const ms = Math.round(performance.now() - t0);
       st.status = `${res.status} ${res.statusText || ""} · ${(text.length / 1024).toFixed(1)} KB · ${ms} ms`;
-      st.out = res.ok && sent.endsWith(".json") ? JSON.stringify(JSON.parse(text), null, 2) : text;
+      // JSON pretty-printed (a search's 300 and 404 are JSON too)
+      st.out = (res.headers.get("Content-Type") || "").startsWith("application/json") ? JSON.stringify(JSON.parse(text), null, 2) : text;
     } catch (err) {
       if (signal.aborted) return;
       st.status = "request failed";
@@ -223,7 +227,25 @@ export function renderApi(data, arg, signal) {
         ${guard([st.lang], () => codeBox("api-sample", "", highlight(samples[st.lang], SAMPLE_LANG[st.lang])))}
       </section>
 
-      ${guard([], () => html`<section class="section">
+      ${guard([], () => html`<section class="section prose">
+        <h2>Search</h2>
+        <p>Find a model or a benchmark by name, with no slug or key: <code>search?model={model}&benchmark={benchmark}&limit={limit}</code>.
+        Names are matched loosely: case, spaces and punctuation do not count (<code>gpt 5</code>, <code>GPT-5</code> and <code>gpt5</code> are the same),
+        an exact name wins over longer ones that contain it, and a benchmark without a version is its current one. Only what the site shows
+        is searched: listed models and benchmarks, and of a score, its source, confidence, error and, for an estimate, why its confidence is
+        not high and the measured scores it came from.</p>
+        <p>Scores are fractions from 0 to 1 (0.614 is 61.4%), and <code>error_pp</code> is in percentage points (the ± on the site).</p>
+        <ul>
+          <li><b>model and benchmark</b>: the one score</li>
+          <li><b>model</b>: the model and its score on every benchmark it has one on</li>
+          <li><b>benchmark</b>: its leaderboard, the top <code>limit</code> (${data.search_limit} unless given, at most ${data.search_max})</li>
+        </ul>
+        <p>A name that fits several answers HTTP 300 with the matches, one that fits none 404 with the closest names, each with the URL to
+        repeat the search with. A name one letter from a single listed one with the same digits (a typo: <code>claud opus</code>) is read as
+        that one, with a <code>note</code> saying so. Examples: ${data.search.map(([what, url], i) => html`${i ? ", " : ""}<a href="${url}" target="_blank" rel="noopener">${what}</a>`)}.</p>
+      </section>
+
+      <section class="section">
         <h2 class="h2">Endpoints</h2>
         <p class="muted">All paths are relative to the base URL. Every JSON document except <code>openapi.json</code> also carries
         <code>api_version</code>, <code>generated_at</code>, <code>data_retrieved_at</code>, <code>harnesses</code> and <code>counts</code>.</p>
@@ -256,7 +278,7 @@ export function renderApi(data, arg, signal) {
         <ul>
           <li><b>Scores are fractions</b> in [0, 1]; the site shows them as percentages. Fields ending in <code>_pp</code> (errors, harness-tax deltas) are already percentage points.</li>
           <li><b>Estimates are never inputs.</b> Every estimate is computed from the same model's <i>measured</i> scores, listed in <code>estimate.inputs</code>. The harness-tax analysis uses measured scores only and feeds no estimate.</li>
-          <li><b>Listed:</b> the API serves every benchmark version and model, the site only the listed ones (<code>listed: true</code>). The <code>counts</code> are of listed ones, so <code>benchmarks.json</code> and <code>models.json</code> hold more.</li>
+          <li><b>What the site shows:</b> the API holds the benchmarks the site lists (an estimate and at least 10 models), their scores, the models with one and the calibrations between them; <code>listed</code> is always true. The harness-tax analysis, as its page, covers every registered benchmark family.</li>
           <li><b>Identifiers:</b> benchmarks are addressed by <code>name/version</code>, models by slug and harness-tax families by <code>family_id</code>. These are stable across data updates; mapping ids are not.</li>
           <li><b>Freshness:</b> responses always reflect the current database; <code>generated_at</code> says when it was last rebuilt. Responses carry an ETag, so revalidating unchanged data is a cheap 304.</li>
           <li><b>Versioning:</b> <code>v1</code> only gains fields. Anything that would break a client goes to <code>/api/v2/</code>, with <code>v1</code> kept alongside it.</li>
